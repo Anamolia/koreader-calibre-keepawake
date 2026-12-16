@@ -14,6 +14,9 @@ Per platform:
 
   * Android: android.timeout.set(-1) (same mechanism as KOReader's own
     "screen timeout" setting); the previous timeout is restored afterwards.
+    Some e-readers (Bigme B6) ignore that, so when KOReader may modify system
+    settings the system screen_off_timeout is also raised and then restored
+    (kept on disk too, so a killed KOReader restores it on next start).
   * Kindle:  the same approach as KOReader's built-in "Keep alive" plugin:
     `lipc-set-prop com.lab126.powerd preventScreenSaver 1`, plus
     PluginShare.keepalive / pause_auto_suspend so KOReader's AutoSuspend
@@ -49,6 +52,45 @@ local function getAndroid()
     return nil
 end
 
+-- Some Android e-readers (Bigme B6 / "HiBreak") ignore FLAG_KEEP_SCREEN_ON:
+-- their PowerStandbyManager drops SCREEN_BRIGHT wake locks and sleeps on the
+-- system screen_off_timeout alone. So we also raise that system setting.
+local SYSTEM_TIMEOUT_AWAKE = 24 * 60 * 60 * 1000 -- calibre drops idle sessions after 5 min anyway
+
+-- Reads (value == nil) or writes Settings.System.SCREEN_OFF_TIMEOUT through JNI.
+-- Returns nil when it cannot (no WRITE_SETTINGS permission, JNI error).
+local function androidSystemTimeout(android, value)
+    -- No android.canWriteSettings(): its Java method is missing in some launchers and
+    -- the JVM aborts. Without permission putInt throws SecurityException, cleared below.
+    local ok, res = pcall(android.jni.context, android.jni, android.app.activity.vm, function(jni)
+        local ffi = require("ffi")
+        local env = jni.env
+        local cr = jni:callObjectMethod(android.app.activity.clazz,
+            "getContentResolver", "()Landroid/content/ContentResolver;")
+        local key = env[0].NewStringUTF(env, "screen_off_timeout")
+        local r
+        if value then
+            r = jni:callStaticBooleanMethod("android/provider/Settings$System", "putInt",
+                "(Landroid/content/ContentResolver;Ljava/lang/String;I)Z", cr, key, ffi.new("int32_t", value))
+        else
+            r = jni:callStaticIntMethod("android/provider/Settings$System", "getInt",
+                "(Landroid/content/ContentResolver;Ljava/lang/String;I)I", cr, key, ffi.new("int32_t", -1))
+        end
+        if env[0].ExceptionCheck(env) ~= 0 then
+            env[0].ExceptionClear(env)
+            r = nil
+        end
+        env[0].DeleteLocalRef(env, key)
+        env[0].DeleteLocalRef(env, cr)
+        return r
+    end)
+    if not ok then
+        logger.warn("calibrekeepawake: system timeout JNI call failed:", res)
+        return nil
+    end
+    return res
+end
+
 local function kindleGetPreventScreenSaver()
     local f = io.popen("lipc-get-prop -i com.lab126.powerd preventScreenSaver 2>/dev/null")
     if not f then return nil end
@@ -82,6 +124,16 @@ local function keepAwake()
         saved.android_timeout = android.timeout.get()
         android.timeout.set(KEEP_SCREEN_ON)
         logger.info("calibrekeepawake: screen kept on (previous timeout:", saved.android_timeout, ")")
+        local system = androidSystemTimeout(android)
+        if system and system > 0 and androidSystemTimeout(android, SYSTEM_TIMEOUT_AWAKE) then
+            saved.system_timeout = system
+            -- On disk too: if KOReader is killed mid-session, init() puts it back.
+            G_reader_settings:saveSetting("calibrekeepawake_system_timeout", system)
+            G_reader_settings:flush()
+            logger.info("calibrekeepawake: system screen timeout raised (previous:", system, "ms)")
+        else
+            logger.warn("calibrekeepawake: cannot change system screen timeout (grant KOReader 'modify system settings' if the device still sleeps)")
+        end
         return
     end
 
@@ -112,6 +164,12 @@ local function restore()
         local timeout = saved.android_timeout or 0 -- 0 = system default
         android.timeout.set(timeout)
         logger.info("calibrekeepawake: screen timeout restored to", timeout)
+        if saved.system_timeout then
+            androidSystemTimeout(android, saved.system_timeout)
+            G_reader_settings:delSetting("calibrekeepawake_system_timeout")
+            G_reader_settings:flush()
+            logger.info("calibrekeepawake: system screen timeout restored to", saved.system_timeout, "ms")
+        end
         return
     end
 
@@ -185,6 +243,14 @@ local CalibreKeepAwake = WidgetContainer:extend{
 
 function CalibreKeepAwake:init()
     state.ui = self.ui
+    -- A previous session ended without restore (KOReader killed): put the system timeout back.
+    local pending = G_reader_settings:readSetting("calibrekeepawake_system_timeout")
+    local android = pending and not state.active and getAndroid()
+    if android and androidSystemTimeout(android, pending) then
+        G_reader_settings:delSetting("calibrekeepawake_system_timeout")
+        G_reader_settings:flush()
+        logger.info("calibrekeepawake: stale system screen timeout restored to", pending, "ms")
+    end
     -- Run after all plugins (including calibre) are initialized.
     UIManager:nextTick(patchCalibreWireless)
 end
